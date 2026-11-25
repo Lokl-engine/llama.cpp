@@ -293,6 +293,7 @@ struct llama_layer {
     struct ggml_tensor * attn_k_lrot_s = nullptr;
     struct ggml_tensor * attn_k_lrot_mu = nullptr;
     struct ggml_tensor * attn_q_lrot_s = nullptr;
+    struct ggml_tensor * attn_q_lrot = nullptr; // optional: the queries' own matrix, when the key matrix is not a rotation
     struct ggml_tensor * attn_v_lrot = nullptr;
     struct ggml_tensor * attn_v_lrot_inv = nullptr;
     struct ggml_tensor * attn_v_lrot_s = nullptr;

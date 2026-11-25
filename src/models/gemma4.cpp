@@ -1,6 +1,23 @@
 #include "models.h"
 #include "llama-impl.h"
 
+// learned cache transform: x [d, n_h, n_tokens] times a matrix. M is {d, d}, one for the layer, or {d, d, n_g}, one per
+// KV head; the n_h heads then come as n_g groups of n_h / n_g, in order
+static ggml_tensor * lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor * x, int64_t d, int64_t n_h, int64_t n_tokens) {
+    x = ggml_cont(ctx0, x);
+    if (ggml_n_dims(M) < 3) {
+        return ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, M, ggml_reshape_2d(ctx0, x, d, n_h * n_tokens)), d, n_h, n_tokens);
+    }
+    const int64_t n_g = M->ne[2];
+    const int64_t r   = n_h / n_g;
+    x = ggml_reshape_4d(ctx0, x, d, r, n_g, n_tokens);
+    x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2));  // {d, r, n_tokens, n_g}
+    x = ggml_mul_mat(ctx0, M, ggml_reshape_3d(ctx0, x, d, r * n_tokens, n_g));
+    x = ggml_reshape_4d(ctx0, x, d, r, n_tokens, n_g);
+    x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2));  // {d, r, n_g, n_tokens}
+    return ggml_reshape_3d(ctx0, x, d, n_h, n_tokens);
+}
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -40,7 +57,7 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
+void llama_model_gemma4::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const uint32_t n_embd_per_layer = hparams.n_embd_per_layer;
@@ -97,12 +114,22 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
         if (hparams.has_kv(i)) {
             const int64_t nkv = n_embd_k / n_embd_head;
             const int64_t hd  = n_embd_head;
-            layer.attn_k_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT,     "weight", i), { hd, hd },     TENSOR_NOT_REQUIRED);
+            // a transform matrix is one for the layer {hd, hd}, or one per KV head {hd, hd, nkv}
+            auto lrot_mat = [&](llm_tensor t) -> ggml_tensor * {
+                const auto name = tn(t, "weight", i);
+                const ggml_tensor * meta = ml.get_tensor_meta(name.str().c_str());
+                if (meta && ggml_n_dims(meta) == 3) {
+                    return create_tensor(name, { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+                }
+                return create_tensor(name, { hd, hd }, TENSOR_NOT_REQUIRED);
+            };
+            layer.attn_k_lrot     = lrot_mat(LLM_TENSOR_ATTN_K_LROT);
             layer.attn_k_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_S,   "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_k_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_MU,  "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_q_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_Q_LROT_S,   "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
-            layer.attn_v_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT,     "weight", i), { hd, hd },     TENSOR_NOT_REQUIRED);
-            layer.attn_v_lrot_inv = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_INV, "weight", i), { hd, hd },     TENSOR_NOT_REQUIRED);
+            layer.attn_q_lrot     = lrot_mat(LLM_TENSOR_ATTN_Q_LROT);
+            layer.attn_v_lrot     = lrot_mat(LLM_TENSOR_ATTN_V_LROT);
+            layer.attn_v_lrot_inv = lrot_mat(LLM_TENSOR_ATTN_V_LROT_INV);
             layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
@@ -357,22 +384,20 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             const auto & lr = model.layers[il];
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
-                Kcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, ggml_cont(ctx0, Kcur), n_embd_head, n_head_kv * n_tokens)),
-                                       n_embd_head, n_head_kv, n_tokens);
+                Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
                 Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
-                Qcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_k_lrot, ggml_reshape_2d(ctx0, ggml_cont(ctx0, Qcur), n_embd_head, n_head * n_tokens)),
-                                       n_embd_head, n_head, n_tokens);
+                // the queries take their own matrix when the key matrix is not a rotation
+                Qcur = lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
             }
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
-                Vcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, lr.attn_v_lrot, ggml_reshape_2d(ctx0, ggml_cont(ctx0, Vcur), n_embd_head, n_head_kv * n_tokens)),
-                                       n_embd_head, n_head_kv, n_tokens);
+                Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);
                 // o = (o' R^T) / s + mu per query head, then the output projection
-                cur = ggml_mul_mat(ctx0, lr.attn_v_lrot_inv, ggml_reshape_2d(ctx0, ggml_cont(ctx0, cur), n_embd_head, n_head * n_tokens));
-                cur = ggml_add(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
+                cur = lrot_mul(ctx0, lr.attn_v_lrot_inv, ggml_reshape_3d(ctx0, ggml_cont(ctx0, cur), n_embd_head, n_head, n_tokens), n_embd_head, n_head, n_tokens);
+                cur = ggml_add(ctx0, ggml_mul(ctx0, cur, lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
                 cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
                 cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
             } else {

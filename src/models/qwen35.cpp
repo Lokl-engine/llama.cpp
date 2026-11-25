@@ -83,6 +83,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
                 layer.attn_k_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_S,   "weight", il), { hd, nkv },    TENSOR_NOT_REQUIRED);
                 layer.attn_k_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_MU,  "weight", il), { hd, nkv },    TENSOR_NOT_REQUIRED);
                 layer.attn_q_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_Q_LROT_S,   "weight", il), { hd, n_head }, TENSOR_NOT_REQUIRED);
+                layer.attn_q_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_Q_LROT,     "weight", il), { hd, hd },     TENSOR_NOT_REQUIRED);
                 layer.attn_v_lrot     = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT,     "weight", il), { hd, hd },     TENSOR_NOT_REQUIRED);
                 layer.attn_v_lrot_inv = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_INV, "weight", il), { hd, hd },     TENSOR_NOT_REQUIRED);
                 layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", il), { hd, nkv },    TENSOR_NOT_REQUIRED);
