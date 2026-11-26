@@ -17,6 +17,10 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// measurements: LLAMA_KV_TYPE_LAYERS="5,11,17,23" with LLAMA_KV_TYPE_LAYERS_TYPE=q8_0 (or q5_1, f16) gives the caches
+// of those layers, keys and values, that type in place of the cache's own. Returns the type layer il is stored in.
+ggml_type llama_kv_layer_type(ggml_type type, int32_t il);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

@@ -62,6 +62,37 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+ggml_type llama_kv_layer_type(ggml_type type, int32_t il) {
+    static const std::vector<int32_t> layers = [] {
+        std::vector<int32_t> res;
+        const char * env = getenv("LLAMA_KV_TYPE_LAYERS");
+        for (const char * p = env; p != nullptr && *p != '\0'; ) {
+            char * end = nullptr;
+            const long v = strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            res.push_back((int32_t) v);
+            p = *end == ',' ? end + 1 : end;
+        }
+        return res;
+    }();
+    static const ggml_type other = [] {
+        const char * env = getenv("LLAMA_KV_TYPE_LAYERS_TYPE");
+        const std::string name = env ? env : "q8_0";
+        if (name == "f16")  { return GGML_TYPE_F16;  }
+        if (name == "q5_1") { return GGML_TYPE_Q5_1; }
+        if (name == "q4_1") { return GGML_TYPE_Q4_1; }
+        return GGML_TYPE_Q8_0;
+    }();
+    for (const int32_t l : layers) {
+        if (l == il) {
+            return other;
+        }
+    }
+    return type;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -230,8 +261,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, llama_kv_layer_type(type_k, il), n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, llama_kv_layer_type(type_v, il), n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);

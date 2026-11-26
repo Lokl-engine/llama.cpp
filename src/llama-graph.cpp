@@ -3114,7 +3114,7 @@ static bool llm_lrot_active(const llama_model & model, const llama_hparams & hpa
         return false;
     }
     const bool own_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT;
-    const ggml_type type = own_type ? cparams.type_swa : (is_k ? cparams.type_k : cparams.type_v);
+    const ggml_type type = llama_kv_layer_type(own_type ? cparams.type_swa : (is_k ? cparams.type_k : cparams.type_v), il);
     static const bool any = getenv("LLAMA_KV_LROT_ANY") != nullptr && atoi(getenv("LLAMA_KV_LROT_ANY")) != 0;
     if (any) {  // measurements: the transform applies whatever the cache type (the 16-bit exactness check)
         return true;

@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-kv-cache.h"
 
 #include <cstdlib>
 
@@ -404,7 +405,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur_pos", il);
 
             const auto & lr = model.layers[il];
-            const ggml_type lrot_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_k;
+            const ggml_type lrot_type = llama_kv_layer_type(hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_k, il);
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
                 Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -416,7 +417,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
                 Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
-                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
+                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, llama_kv_layer_type(hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v, il));
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);
