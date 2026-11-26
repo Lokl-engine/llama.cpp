@@ -6967,6 +6967,10 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         features.push_back({ "FORCE_CUBLAS", "1" });
     #endif
 
+    #ifdef GGML_CUDA_FA_VKQ_F32
+        features.push_back({ "FA_VKQ_F32", "1" });
+    #endif
+
     #ifndef GGML_USE_VMM
         features.push_back({ "NO_VMM", "1" });
     #endif
