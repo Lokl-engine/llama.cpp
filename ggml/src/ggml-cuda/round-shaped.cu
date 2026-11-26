@@ -2,10 +2,11 @@
 
 // GGML_OP_ROUND_SHAPED (see ggml_round_shaped). One thread block per vector, one thread per number: a block of 32
 // numbers is exactly one warp, so its minimum, step and the places of its smallest and largest number come from warp
-// shuffles. The vector's blocks are then done one after another. Inside a block the 32 numbers are rounded in order
-// within the warp: at step k lane k's rounding error goes to the lanes after it by a shuffle. When a block is done
-// its 32 errors are in shared memory and every thread of a later block adds its share of them (its own column's
-// coefficients, contiguous in memory) to what it will take off before its turn. One barrier a block.
+// shuffles. The vector's blocks are then done one after another. A warp first loads the coefficients it needs inside
+// its block (row i of the matrix is read by the 32 lanes side by side), then rounds its 32 numbers in order: at step
+// k lane k's rounding error goes to the lanes after it by a shuffle. When a block is done its 32 errors are in shared
+// memory and every thread of a later block adds its share of them to what it will take off before its turn.
+// One barrier a block.
 static __global__ void round_shaped_f32(
         const float * __restrict__ x, const float * __restrict__ t, float * __restrict__ y,
         const int d, const int n_g, const int levels) {
@@ -39,43 +40,49 @@ static __global__ void round_shaped_f32(
             hi_i = hi_oi;
         }
     }
-    const float mn = lo_v;
-    const float st = (hi_v - lo_v) / (levels - 1);
+    const float mn   = lo_v;
+    const float st   = (hi_v - lo_v) / (levels - 1);
+    const float ist  = st > 0.0f ? 1.0f / st : 0.0f;
+    const float lmax = (float) (levels - 1);
 
-    const float * col = t + (int64_t) (row % n_g)*d*d + (int64_t) c*d;
+    // column c of the group's matrix: tc[i*d] is the coefficient of number i's error
+    const float * tc = t + (int64_t) (row % n_g)*d*d + c;
 
     float acc = 0.0f;
 
     for (int b = 0; b < nb; b++) {
         if (blk == b) {
+            // the coefficients inside the block, loaded before the chain of 32 steps starts
+            float cin[32];
+#pragma unroll
+            for (int k = 0; k < 32; k++) {
+                cin[k] = tc[(int64_t) (b*32 + k)*d];
+            }
+
             w -= acc;
+#pragma unroll
             for (int k = 0; k < 32; k++) {
                 float q = w;
                 if (st > 0.0f) {
-                    float lv = roundf((w - mn) / st);
-                    lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
-                    if (lane == lo_i) {
-                        lv = 0.0f;
-                    }
-                    if (lane == hi_i) {
-                        lv = (float) (levels - 1);
-                    }
-                    q = mn + lv*st;
+                    float lv = roundf((w - mn)*ist);
+                    lv = fminf(fmaxf(lv, 0.0f), lmax);
+                    lv = lane == lo_i ? 0.0f : lv;
+                    lv = lane == hi_i ? lmax : lv;
+                    q  = mn + lv*st;
                 }
                 const float e = __shfl_sync(0xffffffff, w - q, k); // the error of lane k, whose turn it is
                 if (lane == k) {
                     y[row*d + c] = q;
                     s_e[c]       = e;
-                } else if (lane > k) {
-                    w -= e*col[b*32 + k];
                 }
+                w = lane > k ? w - e*cin[k] : w;
             }
         }
         __syncthreads();
         if (blk > b) {
 #pragma unroll
             for (int k = 0; k < 32; k++) {
-                acc += s_e[b*32 + k]*col[b*32 + k];
+                acc += s_e[b*32 + k]*tc[(int64_t) (b*32 + k)*d];
             }
         }
     }

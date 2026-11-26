@@ -673,9 +673,9 @@ kernel void kernel_fwht_tg(
 // holds the numbers tid, tid + nt, ... in registers, so the 32 numbers of a block sit in the 32 threads of one
 // simdgroup and the block's minimum, step and the places of its smallest and largest number come from shuffles.
 // The vector's blocks are then done one after another. Inside a block the 32 numbers are rounded in order within
-// the simdgroup: at step k thread k's rounding error goes to the threads after it by a broadcast. When a block is
-// done its 32 errors are in threadgroup memory and every number of a later block adds its share of them (its own
-// column's coefficients, contiguous in memory) to what is taken off it before its turn. One barrier a block.
+// the simdgroup: at step k thread k's rounding error goes to the threads after it by a broadcast (row i of the
+// matrix is read by the 32 threads side by side). When a block is done its 32 errors are in threadgroup memory and
+// every number of a later block adds its share of them to what is taken off it before its turn. One barrier a block.
 kernel void kernel_round_shaped_f32(
         constant ggml_metal_kargs_round_shaped & args,
         device const float * src0,
@@ -702,6 +702,8 @@ kernel void kernel_round_shaped_f32(
     const int levels = args.levels;
     const int tid    = sgitg * NW + tiisg;
 
+    const float lmax = (float) (levels - 1);
+
     device const float * x = src0 + r * d;
     device       float * y = dst  + r * d;
     device const float * t = src1 + (r % args.n_g) * (int64_t) d * d;
@@ -710,6 +712,7 @@ kernel void kernel_round_shaped_f32(
     float acc[NE_MAX];
     float mn [NE_MAX];
     float st [NE_MAX];
+    float ist[NE_MAX];
     int   lo [NE_MAX];
     int   hi [NE_MAX];
 
@@ -738,7 +741,8 @@ kernel void kernel_round_shaped_f32(
         w  [j] = v;
         acc[j] = 0.0f;
         mn [j] = lo_v;
-        st [j] = (hi_v - lo_v) / (float) (levels - 1);
+        st [j] = (hi_v - lo_v) / lmax;
+        ist[j] = st[j] > 0.0f ? 1.0f / st[j] : 0.0f;
         lo [j] = lo_i;
         hi [j] = hi_i;
     }
@@ -749,29 +753,25 @@ kernel void kernel_round_shaped_f32(
             const int jb = b / nsg;
             const int c  = jb*nt + tid;
 
-            device const float * col = t + (int64_t) c * d;
+            // column c of the matrix: tc[i*d] is the coefficient of number i's error
+            device const float * tc = t + c;
 
             float wb = w[jb] - acc[jb];
             for (int k = 0; k < NW; k++) {
                 float q = wb;
                 if (st[jb] > 0.0f) {
-                    float lv = round((wb - mn[jb]) / st[jb]);
-                    lv = clamp(lv, 0.0f, (float) (levels - 1));
-                    if (tiisg == lo[jb]) {
-                        lv = 0.0f;
-                    }
-                    if (tiisg == hi[jb]) {
-                        lv = (float) (levels - 1);
-                    }
-                    q = mn[jb] + lv*st[jb];
+                    float lv = round((wb - mn[jb])*ist[jb]);
+                    lv = clamp(lv, 0.0f, lmax);
+                    lv = tiisg == lo[jb] ? 0.0f : lv;
+                    lv = tiisg == hi[jb] ? lmax : lv;
+                    q  = mn[jb] + lv*st[jb];
                 }
                 const float e = simd_broadcast(wb - q, (ushort) k); // the error of thread k, whose turn it is
                 if (tiisg == k) {
                     y[c]   = q;
                     s_e[c] = e;
-                } else if (tiisg > k) {
-                    wb -= e*col[b*NW + k];
                 }
+                wb = tiisg > k ? wb - e*tc[(int64_t) (b*NW + k)*d] : wb;
             }
         }
 
@@ -779,11 +779,11 @@ kernel void kernel_round_shaped_f32(
 
         for (int j = 0; j < ne; j++) {
             if (j*nsg + sgitg > b) {
-                device const float * col = t + (int64_t) (j*nt + tid) * d;
+                device const float * tc = t + (j*nt + tid);
 
                 float a = acc[j];
                 for (int k = 0; k < NW; k++) {
-                    a += s_e[b*NW + k]*col[b*NW + k];
+                    a += s_e[b*NW + k]*tc[(int64_t) (b*NW + k)*d];
                 }
                 acc[j] = a;
             }

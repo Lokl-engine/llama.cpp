@@ -2618,12 +2618,12 @@ extern "C" {
 
     // Shaped rounding of vectors that are about to be stored in blocks of 32 numbers with a minimum and a step per
     // block (q4_1: 16 levels, q5_1: 32). a is [d, n_g, ...] (F32, contiguous; d a multiple of 32, at most 1024):
-    // one vector per (group, ...). t is [d, d, n_g] (F32): per group, for every number c the d coefficients
-    // t[i + d*c] (i < c; the rest is not read) that say how much of the rounding error of each earlier number i is
-    // taken off number c before it is rounded (a unit upper-triangular matrix stored by columns, so that the
-    // coefficients one number needs are contiguous). The numbers of a vector are rounded in order. The result has
-    // a's shape; every number lies exactly on a level of its block, and the smallest and the largest number of each
-    // block keep the lowest and the highest level, so a stock writer of that format stores these very levels.
+    // one vector per (group, ...). t is [d, d, n_g] (F32): per group a unit upper-triangular matrix stored by rows,
+    // t[c + d*i] (c > i; the rest is not read) being how much of the rounding error of number i is taken off the
+    // later number c before c is rounded. The numbers of a vector are rounded in order; the errors of a finished
+    // block of 32 are taken off the later blocks together. The result has a's shape; every number lies exactly on a
+    // level of its block, and the smallest and the largest number of each block keep the lowest and the highest
+    // level, so a stock writer of that format stores these very levels.
     GGML_API struct ggml_tensor * ggml_round_shaped(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

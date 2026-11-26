@@ -2240,10 +2240,10 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_round_shaped
 
-// see ggml_round_shaped: per vector, the numbers are rounded in order; before number c is rounded, the errors of the
-// numbers before it are taken off it with the coefficients of its column. The sums are taken in the order the GPU
-// kernels take them (the blocks before c's block first, one block after another, then the numbers before c inside
-// its own block).
+// see ggml_round_shaped: per vector, block after block of 32 numbers. Inside a block the numbers are rounded in order
+// and each error is taken off the later numbers of the block at once; when the block is done, its 32 errors are added,
+// in order, to what each number of the later blocks has taken off before its own block starts. The GPU kernels take
+// the sums in this same order.
 static void ggml_compute_forward_round_shaped_f32(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2263,49 +2263,60 @@ static void ggml_compute_forward_round_shaped_f32(const ggml_compute_params * pa
     const int ith = params->ith;
     const int nth = params->nth;
 
-    float e[1024];
+    float acc[1024];
+    float w[32];
+    float e[32];
 
     for (int64_t r = ith; r < rows; r += nth) {
         const float * x = (const float *) src0->data + r * d;
         float       * y = (float *) dst->data + r * d;
         const float * T = (const float *) src1->data + (r % n_g) * d * d;
 
+        memset(acc, 0, d * sizeof(float));
+
         for (int64_t j = 0; j < nb; j++) {
-            float lo_v = x[j * 32];
-            float hi_v = x[j * 32];
+            const float * xb = x + j * 32;
+
+            float lo_v = xb[0];
+            float hi_v = xb[0];
             int   lo_i = 0;
             int   hi_i = 0;
             for (int k = 1; k < 32; k++) {
-                const float v = x[j * 32 + k];
+                const float v = xb[k];
                 if (v < lo_v) { lo_v = v; lo_i = k; }
                 if (v > hi_v) { hi_v = v; hi_i = k; }
             }
-            const float mn = lo_v;
-            const float st = (hi_v - lo_v) / (levels - 1);
+            const float mn  = lo_v;
+            const float st  = (hi_v - lo_v) / (levels - 1);
+            const float ist = st > 0.0f ? 1.0f / st : 0.0f;
 
             for (int k = 0; k < 32; k++) {
-                const int64_t c   = j * 32 + k;
-                const float * col = T + c * d;
+                w[k] = xb[k] - acc[j * 32 + k];
+            }
 
-                float acc = 0.0f;
-                for (int64_t i = 0; i < j * 32; i++) {
-                    acc += e[i] * col[i];
-                }
-                float w = x[c] - acc;
-                for (int64_t i = j * 32; i < c; i++) {
-                    w -= e[i] * col[i];
-                }
-
-                float q = w;
+            for (int k = 0; k < 32; k++) {
+                float q = w[k];
                 if (st > 0.0f) {
-                    float lv = roundf((w - mn) / st);
+                    float lv = roundf((w[k] - mn) * ist);
                     lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
                     if (k == lo_i) { lv = 0.0f; }
                     if (k == hi_i) { lv = (float) (levels - 1); }
                     q = mn + lv * st;
                 }
-                y[c] = q;
-                e[c] = w - q;
+                y[j * 32 + k] = q;
+                e[k] = w[k] - q;
+
+                const float * t = T + (j * 32 + k) * d + j * 32;   // row of this number, from its block's first column
+                for (int c = k + 1; c < 32; c++) {
+                    w[c] -= e[k] * t[c];
+                }
+            }
+
+            for (int k = 0; k < 32; k++) {
+                const float * t = T + (j * 32 + k) * d;
+                for (int64_t c = (j + 1) * 32; c < d; c++) {
+                    acc[c] += e[k] * t[c];
+                }
             }
         }
     }

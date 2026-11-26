@@ -300,10 +300,10 @@ struct llama_layer {
     struct ggml_tensor * attn_v_lrot_mu = nullptr;
     struct ggml_tensor * attn_o_lrot_s = nullptr;
     struct ggml_tensor * attn_o_lrot_mu = nullptr;
-    // optional: shaped rounding of a q4_1 / q5_1 cache (ggml_round_shaped). Per KV head, for every number of a cached
-    // vector the coefficients of the earlier numbers' rounding errors that are taken off it before it is rounded
-    struct ggml_tensor * attn_k_lrot_w = nullptr;
-    struct ggml_tensor * attn_v_lrot_w = nullptr;
+    // optional: shaped rounding of a q4_1 / q5_1 cache (ggml_round_shaped). Per KV head a unit upper-triangular matrix
+    // stored by rows: row i says how much of number i's rounding error is taken off each later number of the vector
+    struct ggml_tensor * attn_k_lrot_u = nullptr;
+    struct ggml_tensor * attn_v_lrot_u = nullptr;
     struct ggml_tensor * attn_out_norm   = nullptr;
     struct ggml_tensor * attn_out_norm_b = nullptr;
     struct ggml_tensor * attn_q_a_norm   = nullptr;

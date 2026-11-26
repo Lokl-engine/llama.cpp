@@ -152,8 +152,8 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader & ml) {
             layer.attn_v_lrot_inv = lrot_mat(LLM_TENSOR_ATTN_V_LROT_INV);
             layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
-            layer.attn_k_lrot_w   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_W,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
-            layer.attn_v_lrot_w   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_W,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+            layer.attn_k_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+            layer.attn_v_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_MU,  "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
         }
@@ -408,7 +408,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
                 Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
-                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_w, lrot_type);
+                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_u, lrot_type);
                 Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
                 // the queries take their own matrix when the key matrix is not a rotation
                 Qcur = lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
@@ -416,7 +416,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
                 Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
-                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_w, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
+                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);
