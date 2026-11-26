@@ -3115,6 +3115,10 @@ static bool llm_lrot_active(const llama_model & model, const llama_hparams & hpa
     }
     const bool own_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT;
     const ggml_type type = own_type ? cparams.type_swa : (is_k ? cparams.type_k : cparams.type_v);
+    static const bool any = getenv("LLAMA_KV_LROT_ANY") != nullptr && atoi(getenv("LLAMA_KV_LROT_ANY")) != 0;
+    if (any) {  // measurements: the transform applies whatever the cache type (the 16-bit exactness check)
+        return true;
+    }
     if (type == GGML_TYPE_Q5_1) {
         // measurements: LLAMA_KV_LROT_Q5=1 lets a learned transform apply to a q5_1 cache as well
         static const bool q5 = getenv("LLAMA_KV_LROT_Q5") != nullptr && atoi(getenv("LLAMA_KV_LROT_Q5")) != 0;

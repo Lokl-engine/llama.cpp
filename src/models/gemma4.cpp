@@ -1,6 +1,11 @@
 #include "models.h"
 #include "llama-impl.h"
 
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
 // learned cache transform: x [d, n_h, n_tokens] times a matrix. M is {d, d}, one for the layer, or {d, d, n_g}, one per
 // KV head; the n_h heads then come as n_g groups of n_h / n_g, in order
 static ggml_tensor * lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor * x, int64_t d, int64_t n_h, int64_t n_tokens) {
@@ -16,6 +21,80 @@ static ggml_tensor * lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor 
     x = ggml_reshape_4d(ctx0, x, d, r, n_tokens, n_g);
     x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2));  // {d, r, n_g, n_tokens}
     return ggml_reshape_3d(ctx0, x, d, n_h, n_tokens);
+}
+
+// Shaped rounding of a q4_1 / q5_1 cache (measuring build: a CPU op). x {d, n_g, n_tokens} holds the vectors the cache
+// is about to round in blocks of 32 (a minimum and a step per block, `levels` levels). Plain rounding takes every
+// number to its nearest level, so the error is equally large in every direction. Here the numbers of a vector are
+// rounded one after another and each one's error is spread over the numbers still to come, by row i of the head's
+// matrix T {d, d, n_g} (unit upper triangular; computed offline from what the queries, or the output projection, see),
+// which leaves the error where it matters least. The result lies exactly on each block's levels and the block's
+// smallest and largest number keep the end levels, so the stock writer stores these very levels: the cache format and
+// every reader are unchanged.
+struct lrot_shape_params {
+    int levels;
+};
+
+static void lrot_shape_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * userdata) {
+    const int levels = ((const lrot_shape_params *) userdata)->levels;
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst));
+    const int64_t d    = a->ne[0];
+    const int64_t n_g  = a->ne[1];
+    const int64_t rows = a->ne[1] * a->ne[2];
+    GGML_ASSERT(d % 32 == 0 && b->ne[0] == d && b->ne[1] == d && b->ne[2] == n_g);
+    const int64_t nb = d / 32;
+    std::vector<float> w(d), mn(nb), st(nb);
+    std::vector<int> lo(nb), hi(nb);
+    for (int64_t r = ith; r < rows; r += nth) {
+        const float * x = (const float *) a->data + r * d;
+        float * y = (float *) dst->data + r * d;
+        const float * T = (const float *) b->data + (r % n_g) * d * d;
+        memcpy(w.data(), x, d * sizeof(float));
+        for (int64_t j = 0; j < nb; j++) {
+            float lo_v = x[j * 32], hi_v = x[j * 32];
+            int lo_i = 0, hi_i = 0;
+            for (int k = 1; k < 32; k++) {
+                const float v = x[j * 32 + k];
+                if (v < lo_v) { lo_v = v; lo_i = k; }
+                if (v > hi_v) { hi_v = v; hi_i = k; }
+            }
+            mn[j] = lo_v; st[j] = (hi_v - lo_v) / (levels - 1); lo[j] = lo_i; hi[j] = hi_i;
+        }
+        for (int64_t i = 0; i < d; i++) {
+            const int64_t j = i / 32;
+            const int k = (int) (i % 32);
+            float q = w[i];
+            if (st[j] > 0.0f) {
+                float lv = roundf((w[i] - mn[j]) / st[j]);
+                lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
+                if (k == lo[j]) { lv = 0.0f; }
+                if (k == hi[j]) { lv = (float) (levels - 1); }
+                q = mn[j] + lv * st[j];
+            }
+            y[i] = q;
+            const float e = w[i] - q;
+            if (e != 0.0f) {
+                const float * t = T + i * d;
+                for (int64_t c = i + 1; c < d; c++) {
+                    w[c] -= e * t[c];
+                }
+            }
+        }
+    }
+}
+
+static ggml_tensor * lrot_shape(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * T, ggml_type type) {
+    static lrot_shape_params p16 = { 16 };
+    static lrot_shape_params p32 = { 32 };
+    if (T == nullptr || (type != GGML_TYPE_Q4_1 && type != GGML_TYPE_Q5_1)) {
+        return x;
+    }
+    static const bool off = getenv("LLAMA_KV_SHAPE_OFF") != nullptr && atoi(getenv("LLAMA_KV_SHAPE_OFF")) != 0;
+    if (off) {  // measurements: the same maps with plain rounding
+        return x;
+    }
+    return ggml_map_custom2(ctx0, ggml_cont(ctx0, x), T, lrot_shape_op, GGML_N_TASKS_MAX, type == GGML_TYPE_Q4_1 ? &p16 : &p32);
 }
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
@@ -132,6 +211,8 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader & ml) {
             layer.attn_v_lrot_inv = lrot_mat(LLM_TENSOR_ATTN_V_LROT_INV);
             layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
+            layer.attn_k_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+            layer.attn_v_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_MU,  "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
         }
@@ -382,9 +463,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur_pos", il);
 
             const auto & lr = model.layers[il];
+            const ggml_type lrot_type = hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_k;
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
                 Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_u, lrot_type);
                 Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
                 // the queries take their own matrix when the key matrix is not a rotation
                 Qcur = lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
@@ -392,6 +475,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
                 Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);
