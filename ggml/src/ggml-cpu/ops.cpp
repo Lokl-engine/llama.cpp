@@ -2238,6 +2238,96 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_round_shaped
+
+// see ggml_round_shaped: per vector, the numbers are rounded one after another to their block's levels and each
+// rounding error is spread over the numbers still to come by row i of the group's matrix
+static void ggml_compute_forward_round_shaped_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const int     levels = ggml_get_op_params_i32(dst, 0);
+    const int64_t d      = src0->ne[0];
+    const int64_t n_g    = src0->ne[1];
+    const int64_t rows   = ggml_nelements(src0) / d;
+    const int64_t nb     = d / 32;
+
+    GGML_ASSERT(d % 32 == 0 && d <= 1024);
+    GGML_ASSERT(src1->ne[0] == d && src1->ne[1] == d && src1->ne[2] == n_g);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float w[1024];
+    float mn[32];
+    float st[32];
+    int   lo[32];
+    int   hi[32];
+
+    for (int64_t r = ith; r < rows; r += nth) {
+        const float * x = (const float *) src0->data + r * d;
+        float       * y = (float *) dst->data + r * d;
+        const float * T = (const float *) src1->data + (r % n_g) * d * d;
+
+        memcpy(w, x, d * sizeof(float));
+
+        for (int64_t j = 0; j < nb; j++) {
+            float lo_v = x[j * 32];
+            float hi_v = x[j * 32];
+            int   lo_i = 0;
+            int   hi_i = 0;
+            for (int k = 1; k < 32; k++) {
+                const float v = x[j * 32 + k];
+                if (v < lo_v) { lo_v = v; lo_i = k; }
+                if (v > hi_v) { hi_v = v; hi_i = k; }
+            }
+            mn[j] = lo_v;
+            st[j] = (hi_v - lo_v) / (levels - 1);
+            lo[j] = lo_i;
+            hi[j] = hi_i;
+        }
+
+        for (int64_t i = 0; i < d; i++) {
+            const int64_t j = i / 32;
+            const int     k = (int) (i % 32);
+
+            float q = w[i];
+            if (st[j] > 0.0f) {
+                float lv = roundf((w[i] - mn[j]) / st[j]);
+                lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
+                if (k == lo[j]) { lv = 0.0f; }
+                if (k == hi[j]) { lv = (float) (levels - 1); }
+                q = mn[j] + lv * st[j];
+            }
+            y[i] = q;
+
+            const float e = w[i] - q;
+            if (e != 0.0f) {
+                const float * t = T + i * d;
+                for (int64_t c = i + 1; c < d; c++) {
+                    w[c] -= e * t[c];
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_round_shaped(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_round_shaped_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

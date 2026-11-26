@@ -2068,6 +2068,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_sleep(params, tensor);
             } break;
+        case GGML_OP_ROUND_SHAPED:
+            {
+                ggml_compute_forward_round_shaped(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
@@ -2409,6 +2413,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_OUT_PROD:
         case GGML_OP_SET_ROWS:
+        case GGML_OP_ROUND_SHAPED:
             {
                 n_tasks = n_threads;
             } break;

@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_ROUND_SHAPED,
+
         GGML_OP_COUNT,
     };
 
@@ -2613,6 +2615,18 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,   // wait after this tensor has executed, return value is simply a full view of this tensor
             int32_t               us); // amount of time to wait in microseconds
+
+    // Shaped rounding of vectors that are about to be stored in blocks of 32 numbers with a minimum and a step per
+    // block (q4_1: 16 levels, q5_1: 32). a is [d, n_g, ...] (F32, contiguous; d a multiple of 32, at most 1024):
+    // one vector per (group, ...). t is [d, d, n_g] (F32): per group a unit upper-triangular matrix whose row i says
+    // how the rounding error of number i is spread over the numbers after it before they are rounded. The result
+    // has a's shape; every number lies exactly on a level of its block, and the smallest and the largest number of
+    // each block keep the lowest and the highest level, so a stock writer of that format stores these very levels.
+    GGML_API struct ggml_tensor * ggml_round_shaped(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * t,
+            int                   levels);
 
     // loss function
 
