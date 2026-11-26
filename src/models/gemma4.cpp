@@ -22,11 +22,11 @@ static ggml_tensor * lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor 
 
 // Shaped rounding of a q4_1 / q5_1 cache. x {d, n_g, n_tokens} holds the vectors the cache is about to round in blocks
 // of 32 (a minimum and a step per block). Plain rounding takes every number to its nearest level, so the error is
-// equally large in every direction. ggml_round_shaped rounds the numbers of a vector one after another and spreads
-// each one's error over the numbers still to come, by row i of the head's matrix T {d, d, n_g} (unit upper
-// triangular; computed offline from what the queries, or the output, are sensitive to), which leaves the error where
-// it matters least. The result lies on each block's levels, so the stock writer stores those very levels: the cache
-// format and every reader are unchanged.
+// equally large in every direction. ggml_round_shaped rounds the numbers of a vector in order and, before each one,
+// takes off it a share of the earlier numbers' rounding errors, given by the head's matrix T {d, d, n_g} (computed
+// offline from what the queries, or the output, are sensitive to), which leaves the error where it matters least.
+// The result lies on each block's levels, so the stock writer stores those very levels: the cache format and every
+// reader are unchanged.
 static ggml_tensor * lrot_shape(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * T, ggml_type type) {
     if (T == nullptr || (type != GGML_TYPE_Q4_1 && type != GGML_TYPE_Q5_1)) {
         return x;
@@ -152,8 +152,8 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader & ml) {
             layer.attn_v_lrot_inv = lrot_mat(LLM_TENSOR_ATTN_V_LROT_INV);
             layer.attn_v_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_S,   "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
             layer.attn_v_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_MU,  "weight", i), { hd, nkv },    TENSOR_NOT_REQUIRED);
-            layer.attn_k_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
-            layer.attn_v_lrot_u   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_U,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+            layer.attn_k_lrot_w   = create_tensor(tn(LLM_TENSOR_ATTN_K_LROT_W,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
+            layer.attn_v_lrot_w   = create_tensor(tn(LLM_TENSOR_ATTN_V_LROT_W,   "weight", i), { hd, hd, nkv }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_s   = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_S,   "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
             layer.attn_o_lrot_mu  = create_tensor(tn(LLM_TENSOR_ATTN_O_LROT_MU,  "weight", i), { hd, n_head }, TENSOR_NOT_REQUIRED);
         }
@@ -408,7 +408,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
                 Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
-                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_u, lrot_type);
+                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_w, lrot_type);
                 Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
                 // the queries take their own matrix when the key matrix is not a rotation
                 Qcur = lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
@@ -416,7 +416,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
                 Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
-                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
+                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_w, hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v);
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);

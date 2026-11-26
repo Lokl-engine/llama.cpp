@@ -2,26 +2,28 @@
 
 // GGML_OP_ROUND_SHAPED (see ggml_round_shaped). One thread block per vector, one thread per number: a block of 32
 // numbers is exactly one warp, so its minimum, step and the places of its smallest and largest number come from warp
-// shuffles. Then the vector's d numbers are rounded one after another: thread i rounds its number and publishes the
-// error, every thread after it takes its share of that error (row i of the group's matrix) before its own turn.
-// The published error alternates between two slots: the slot of step i is written again only at step i + 2, by a
-// thread that has passed the barrier of step i + 1, which every reader of step i reaches only after reading.
+// shuffles. The vector's blocks are then done one after another. Inside a block the 32 numbers are rounded in order
+// within the warp: at step k lane k's rounding error goes to the lanes after it by a shuffle. When a block is done
+// its 32 errors are in shared memory and every thread of a later block adds its share of them (its own column's
+// coefficients, contiguous in memory) to what it will take off before its turn. One barrier a block.
 static __global__ void round_shaped_f32(
         const float * __restrict__ x, const float * __restrict__ t, float * __restrict__ y,
         const int d, const int n_g, const int levels) {
-    const int64_t row = blockIdx.x;
-    const int     c   = threadIdx.x;
-    const int     k   = c % 32;
+    const int64_t row  = blockIdx.x;
+    const int     c    = threadIdx.x;
+    const int     lane = c % 32;
+    const int     blk  = c / 32;
+    const int     nb   = d / 32;
 
-    __shared__ float s_e[2];
+    __shared__ float s_e[1024];
 
     float w = x[row*d + c];
 
     // the block's smallest and largest number and where they are (the first one on a tie, as the CPU code)
     float lo_v = w;
     float hi_v = w;
-    int   lo_i = k;
-    int   hi_i = k;
+    int   lo_i = lane;
+    int   hi_i = lane;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         const float lo_o  = ggml_cuda_shfl_xor(lo_v, offset, 32);
@@ -40,28 +42,41 @@ static __global__ void round_shaped_f32(
     const float mn = lo_v;
     const float st = (hi_v - lo_v) / (levels - 1);
 
-    const float * tg = t + (int64_t) (row % n_g)*d*d;
+    const float * col = t + (int64_t) (row % n_g)*d*d + (int64_t) c*d;
 
-    for (int i = 0; i < d; i++) {
-        if (c == i) {
-            float q = w;
-            if (st > 0.0f) {
-                float lv = roundf((w - mn) / st);
-                lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
-                if (k == lo_i) {
-                    lv = 0.0f;
+    float acc = 0.0f;
+
+    for (int b = 0; b < nb; b++) {
+        if (blk == b) {
+            w -= acc;
+            for (int k = 0; k < 32; k++) {
+                float q = w;
+                if (st > 0.0f) {
+                    float lv = roundf((w - mn) / st);
+                    lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
+                    if (lane == lo_i) {
+                        lv = 0.0f;
+                    }
+                    if (lane == hi_i) {
+                        lv = (float) (levels - 1);
+                    }
+                    q = mn + lv*st;
                 }
-                if (k == hi_i) {
-                    lv = (float) (levels - 1);
+                const float e = __shfl_sync(0xffffffff, w - q, k); // the error of lane k, whose turn it is
+                if (lane == k) {
+                    y[row*d + c] = q;
+                    s_e[c]       = e;
+                } else if (lane > k) {
+                    w -= e*col[b*32 + k];
                 }
-                q = mn + lv*st;
             }
-            y[row*d + c] = q;
-            s_e[i & 1] = w - q;
         }
         __syncthreads();
-        if (c > i) {
-            w -= s_e[i & 1]*tg[(int64_t) i*d + c];
+        if (blk > b) {
+#pragma unroll
+            for (int k = 0; k < 32; k++) {
+                acc += s_e[b*32 + k]*col[b*32 + k];
+            }
         }
     }
 }

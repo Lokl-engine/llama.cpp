@@ -672,10 +672,10 @@ kernel void kernel_fwht_tg(
 // GGML_OP_ROUND_SHAPED (see ggml_round_shaped). One vector of d numbers per threadgroup of nt threads; thread tid
 // holds the numbers tid, tid + nt, ... in registers, so the 32 numbers of a block sit in the 32 threads of one
 // simdgroup and the block's minimum, step and the places of its smallest and largest number come from shuffles.
-// Then the numbers are rounded one after another: the owner of number i rounds it and publishes the error, every
-// thread takes its numbers' share of that error (row i of the group's matrix) before their turn. The published
-// error alternates between two slots: the slot of step i is written again only at step i + 2, by a thread that has
-// passed the barrier of step i + 1, which every reader of step i reaches only after reading.
+// The vector's blocks are then done one after another. Inside a block the 32 numbers are rounded in order within
+// the simdgroup: at step k thread k's rounding error goes to the threads after it by a broadcast. When a block is
+// done its 32 errors are in threadgroup memory and every number of a later block adds its share of them (its own
+// column's coefficients, contiguous in memory) to what is taken off it before its turn. One barrier a block.
 kernel void kernel_round_shaped_f32(
         constant ggml_metal_kargs_round_shaped & args,
         device const float * src0,
@@ -687,7 +687,7 @@ kernel void kernel_round_shaped_f32(
     constexpr int NW     = N_SIMDWIDTH;
     constexpr int NE_MAX = 4;
 
-    threadgroup float s_e[2];
+    threadgroup float s_e[NE_MAX*GGML_METAL_ROUND_SHAPED_NT];
 
     const int64_t r = tgpig.x;
     if (r >= args.nrows) {
@@ -697,6 +697,8 @@ kernel void kernel_round_shaped_f32(
     const int d      = args.d;
     const int nt     = args.nt;
     const int ne     = d / nt;
+    const int nsg    = nt / NW;      // simdgroups in the threadgroup = blocks per register
+    const int nb     = d / NW;
     const int levels = args.levels;
     const int tid    = sgitg * NW + tiisg;
 
@@ -704,11 +706,12 @@ kernel void kernel_round_shaped_f32(
     device       float * y = dst  + r * d;
     device const float * t = src1 + (r % args.n_g) * (int64_t) d * d;
 
-    float w [NE_MAX];
-    float mn[NE_MAX];
-    float st[NE_MAX];
-    int   lo[NE_MAX];
-    int   hi[NE_MAX];
+    float w  [NE_MAX];
+    float acc[NE_MAX];
+    float mn [NE_MAX];
+    float st [NE_MAX];
+    int   lo [NE_MAX];
+    int   hi [NE_MAX];
 
     for (int j = 0; j < ne; j++) {
         const float v = x[j*nt + tid];
@@ -732,40 +735,57 @@ kernel void kernel_round_shaped_f32(
             }
         }
 
-        w [j] = v;
-        mn[j] = lo_v;
-        st[j] = (hi_v - lo_v) / (float) (levels - 1);
-        lo[j] = lo_i;
-        hi[j] = hi_i;
+        w  [j] = v;
+        acc[j] = 0.0f;
+        mn [j] = lo_v;
+        st [j] = (hi_v - lo_v) / (float) (levels - 1);
+        lo [j] = lo_i;
+        hi [j] = hi_i;
     }
 
-    for (int i = 0; i < d; i++) {
-        const int ji = i / nt;
+    for (int b = 0; b < nb; b++) {
+        // block b is register b / nsg of simdgroup b % nsg
+        if (sgitg == b % nsg) {
+            const int jb = b / nsg;
+            const int c  = jb*nt + tid;
 
-        if (tid == i % nt) {
-            float q = w[ji];
-            if (st[ji] > 0.0f) {
-                float lv = round((w[ji] - mn[ji]) / st[ji]);
-                lv = clamp(lv, 0.0f, (float) (levels - 1));
-                if (tiisg == lo[ji]) {
-                    lv = 0.0f;
+            device const float * col = t + (int64_t) c * d;
+
+            float wb = w[jb] - acc[jb];
+            for (int k = 0; k < NW; k++) {
+                float q = wb;
+                if (st[jb] > 0.0f) {
+                    float lv = round((wb - mn[jb]) / st[jb]);
+                    lv = clamp(lv, 0.0f, (float) (levels - 1));
+                    if (tiisg == lo[jb]) {
+                        lv = 0.0f;
+                    }
+                    if (tiisg == hi[jb]) {
+                        lv = (float) (levels - 1);
+                    }
+                    q = mn[jb] + lv*st[jb];
                 }
-                if (tiisg == hi[ji]) {
-                    lv = (float) (levels - 1);
+                const float e = simd_broadcast(wb - q, (ushort) k); // the error of thread k, whose turn it is
+                if (tiisg == k) {
+                    y[c]   = q;
+                    s_e[c] = e;
+                } else if (tiisg > k) {
+                    wb -= e*col[b*NW + k];
                 }
-                q = mn[ji] + lv*st[ji];
             }
-            y[i] = q;
-            s_e[i & 1] = w[ji] - q;
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float e = s_e[i & 1];
         for (int j = 0; j < ne; j++) {
-            const int c = j*nt + tid;
-            if (c > i) {
-                w[j] -= e*t[(int64_t) i*d + c];
+            if (j*nsg + sgitg > b) {
+                device const float * col = t + (int64_t) (j*nt + tid) * d;
+
+                float a = acc[j];
+                for (int k = 0; k < NW; k++) {
+                    a += s_e[b*NW + k]*col[b*NW + k];
+                }
+                acc[j] = a;
             }
         }
     }
