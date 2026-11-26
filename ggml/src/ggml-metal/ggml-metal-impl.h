@@ -1296,6 +1296,17 @@ typedef struct {
     int32_t nrows;
 } ggml_metal_kargs_fwht;
 
+// GGML_OP_ROUND_SHAPED: one vector of d numbers per threadgroup of nt threads (d a multiple of nt)
+#define GGML_METAL_ROUND_SHAPED_NT 256
+
+typedef struct {
+    int32_t nrows;
+    int32_t d;
+    int32_t n_g;
+    int32_t levels;
+    int32_t nt;
+} ggml_metal_kargs_round_shaped;
+
 typedef struct {
     int64_t  ne0;
     float    start;

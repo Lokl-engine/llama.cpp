@@ -1906,6 +1906,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_ROUND_SHAPED:
+            // one vector per threadgroup of GGML_METAL_ROUND_SHAPED_NT threads, at most 4 numbers a thread
+            return has_simdgroup_reduction &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] % GGML_METAL_ROUND_SHAPED_NT == 0 && op->src[0]->ne[0] <= 4*GGML_METAL_ROUND_SHAPED_NT &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
         case GGML_OP_MUL_MAT:
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
                 return false;

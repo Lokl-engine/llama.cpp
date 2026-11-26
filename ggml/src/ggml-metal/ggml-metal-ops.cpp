@@ -380,6 +380,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_solve_tri(ctx, idx);
             } break;
+        case GGML_OP_ROUND_SHAPED:
+            {
+                n_fuse = ggml_metal_op_round_shaped(ctx, idx);
+            } break;
         case GGML_OP_MUL_MAT:
             {
                 n_fuse = ggml_metal_op_mul_mat(ctx, idx);
@@ -2511,6 +2515,44 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
 
     const int64_t n_tg = (nrows + sg_per_tg - 1) / sg_per_tg;
     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 32*sg_per_tg, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_round_shaped(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    const int64_t d     = src0->ne[0];
+    const int64_t nrows = ggml_nelements(src0) / d;
+
+    GGML_ASSERT(d % GGML_METAL_ROUND_SHAPED_NT == 0 && d <= 4*GGML_METAL_ROUND_SHAPED_NT);
+    GGML_ASSERT(src1->ne[0] == d && src1->ne[1] == d && src1->ne[2] == src0->ne[1]);
+
+    ggml_metal_kargs_round_shaped args = {
+        /*.nrows  =*/ (int32_t) nrows,
+        /*.d      =*/ (int32_t) d,
+        /*.n_g    =*/ (int32_t) src0->ne[1],
+        /*.levels =*/ ggml_get_op_params_i32(op, 0),
+        /*.nt     =*/ GGML_METAL_ROUND_SHAPED_NT,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_round_shaped(lib);
+
+    GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= GGML_METAL_ROUND_SHAPED_NT);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src0), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src1), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, GGML_METAL_ROUND_SHAPED_NT, 1, 1);
 
     return 1;
 }
