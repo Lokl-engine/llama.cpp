@@ -1051,12 +1051,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
 #if defined(TURING_MMA_AVAILABLE)
         if constexpr (cols_per_warp == 8 && !std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
-            // 32-bit sums: elements 2l and 2l + 1 are what the two halves of half2 element l were
+            // 32-bit sums: elements 2l and 2l + 1 are what the two halves of half2 element l were.
+            // The running maximum seldom moves after the first blocks of keys, and a factor of exactly 1 changes
+            // nothing: skip the pass then (four times as many multiplications as with half2).
+            if (KQ_max_scale[0] != 1.0f || KQ_max_scale[cols_per_thread - 1] != 1.0f) {
 #pragma unroll
-            for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
+                for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
 #pragma unroll
-                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale[l % 2 == 0 ? 0 : cols_per_thread - 1];
+                    for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale[l % 2 == 0 ? 0 : cols_per_thread - 1];
+                    }
                 }
             }
         } else if constexpr (cols_per_warp == 8) {
@@ -1071,11 +1075,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         } else if constexpr (!std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
             // 32-bit sums, 16 columns a warp: half2 element m belonged to column m % 2, float element l to half2 element l / 2
             static_assert(cols_per_thread == 2, "bad cols_per_thread");
+            if (KQ_max_scale[0] != 1.0f || KQ_max_scale[1] != 1.0f) { // see the 8-column case
 #pragma unroll
-            for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
+                for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
 #pragma unroll
-                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
+                    for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
+                    }
                 }
             }
         } else {
@@ -1702,12 +1708,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
 #if defined(TURING_MMA_AVAILABLE)
         if constexpr (cols_per_warp == 8 && !std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
-            // 32-bit sums: elements 2l and 2l + 1 are what the two halves of half2 element l were
+            // 32-bit sums: elements 2l and 2l + 1 are what the two halves of half2 element l were.
+            // The running maximum seldom moves after the first blocks of keys, and a factor of exactly 1 changes
+            // nothing: skip the pass then (four times as many multiplications as with half2).
+            if (KQ_max_scale[0] != 1.0f || KQ_max_scale[cols_per_thread - 1] != 1.0f) {
 #pragma unroll
-            for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
+                for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
 #pragma unroll
-                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale[l % 2 == 0 ? 0 : cols_per_thread - 1];
+                    for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale[l % 2 == 0 ? 0 : cols_per_thread - 1];
+                    }
                 }
             }
         } else if constexpr (cols_per_warp == 8) {
@@ -1722,11 +1732,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         } else if constexpr (!std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
             // 32-bit sums, 16 columns a warp: half2 element m belonged to column m % 2, float element l to half2 element l / 2
             static_assert(cols_per_thread == 2, "bad cols_per_thread");
+            if (KQ_max_scale[0] != 1.0f || KQ_max_scale[1] != 1.0f) { // see the 8-column case
 #pragma unroll
-            for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
+                for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
 #pragma unroll
-                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
+                    for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
+                    }
                 }
             }
         } else {
