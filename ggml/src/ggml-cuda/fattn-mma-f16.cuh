@@ -96,7 +96,14 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512,  8, 128, 2,  64, 128, 128, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 16, 256, 1,  64, 128, 128, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 32, 256, 1,  32, 128, 128, 128, 1, false);
+#if defined(GGML_CUDA_FA_VKQ_F32)
+    // 32-bit value sums use the thin tiles here (mma_tile_sizes<512, 64>), and those want 64 keys a block. Measured
+    // on H200 against 16-bit sums with wide tiles and 32 keys (16-bit cache, prompts of 31,000 / 132,000 tokens):
+    // thin tiles and 32 keys -6.1% / -12.7% reading speed, thin tiles and 64 keys -0.5% / +0.6%.
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  64, 128, 128, 128, 1, false);
+#else
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  32, 128, 128, 128, 1, false);
+#endif // defined(GGML_CUDA_FA_VKQ_F32)
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512,  8,  64, 4,  32, 288, 256, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 16,  64, 4,  32, 288, 256, 128, 1, false);
