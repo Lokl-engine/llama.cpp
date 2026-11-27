@@ -270,8 +270,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         }
     }
 
+    // Measuring switch: GGML_CUDA_FA_COLS_512=32 reads batches of 512-wide heads with the 32-column kernels. With 32-bit
+    // value sums (GGML_CUDA_FA_VKQ_F32) the 64-column kernel holds 256 32-bit numbers a thread for a 512-wide head,
+    // more than a thread has registers; the 32-column kernel holds 128, what the 64-column one held with 16-bit sums.
+    static const bool cols_512_32 = getenv("GGML_CUDA_FA_COLS_512") != nullptr && atoi(getenv("GGML_CUDA_FA_COLS_512")) == 32;
+
     if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
-            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256) || (DKQ == 512 && cols_512_32)) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
         return;
     }
