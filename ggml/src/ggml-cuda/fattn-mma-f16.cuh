@@ -677,26 +677,33 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     }
 }
 
-// The running sum of softmax weight times value. Upstream keeps it in 16 bits (T_C_VKQ = tile<16, 4, half2> for the
-// kernels with 8 columns a warp, which are all the kernels of head sizes 256 and 512). Every tensor-core instruction
-// then rounds the sum to 11 bits, and the error grows with the number of keys: measured on Gemma 4 31B with a
-// 16-bit cache, KL to 32-bit attention 0.0009 at 8,192 keys, 0.0045 at 32,768 and 0.0100 at 65,536, while the
-// 16-bit cache itself costs 0.0001-0.0004. With GGML_CUDA_FA_VKQ_F32 the sum is kept in 32 bits (the same
-// instruction with a 32-bit accumulator, as the scores already use) and rounded to 16 bits once, when it is handed
-// to the code that combines and writes the result. The other tile layouts keep upstream's types.
+// The running sum of softmax weight times value. Upstream keeps it in 16 bits on NVIDIA cards (T_C_VKQ =
+// tile<16, 4, half2> for the kernels with 8 columns a warp, tile<16, 8, half2> for those with 16: the latter read
+// a prompt batch, 64 columns a block). Every tensor-core instruction then rounds the sum to 11 bits, and the error
+// grows with the number of keys: measured on Gemma 4 31B with a 16-bit cache, KL to 32-bit attention 0.0009 at
+// 8,192 keys, 0.0045 at 32,768 and 0.0100 at 65,536, while the 16-bit cache itself costs 0.0001-0.0004. With
+// GGML_CUDA_FA_VKQ_F32 the sum is kept in 32 bits (the same instruction with a 32-bit accumulator, as the scores
+// already use) and rounded to 16 bits once, when it is handed to the code that combines and writes the result.
+// Float elements 2m and 2m + 1 hold what the two halves of half2 element m held.
 template<typename T_C_VKQ> struct fattn_vkq_acc {
 #if defined(TURING_MMA_AVAILABLE) && defined(GGML_CUDA_FA_VKQ_F32)
-    using type = typename std::conditional<std::is_same_v<T_C_VKQ, tile<16, 4, half2>>, tile<16, 8, float>, T_C_VKQ>::type;
+    using type = typename std::conditional<std::is_same_v<T_C_VKQ, tile<16, 4, half2>>, tile<16, 8, float>,
+                 typename std::conditional<std::is_same_v<T_C_VKQ, tile<16, 8, half2>>, tile<16, 16, float>, T_C_VKQ>::type>::type;
 #else
     using type = T_C_VKQ;
 #endif // defined(TURING_MMA_AVAILABLE) && defined(GGML_CUDA_FA_VKQ_F32)
 };
 
-#if defined(TURING_MMA_AVAILABLE)
-static __device__ __forceinline__ tile<16, 4, half2> fattn_vkq_h2(const tile<16, 4, half2> & t) {
+// The accumulator as the 16-bit tile the combining / writing code expects.
+template<typename T>
+static __device__ __forceinline__ T fattn_vkq_h2(const T & t) {
     return t;
 }
+#if defined(TURING_MMA_AVAILABLE)
 static __device__ __forceinline__ tile<16, 4, half2> fattn_vkq_h2(const tile<16, 8, float> & t) {
+    return get_half2(t);
+}
+static __device__ __forceinline__ tile<16, 8, half2> fattn_vkq_h2(const tile<16, 16, float> & t) {
     return get_half2(t);
 }
 #endif // defined(TURING_MMA_AVAILABLE)
@@ -1059,6 +1066,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
                 for (int l = 0; l < T_C_VKQ::ne; ++l) {
                     VKQ_C[i].x[l] *= KQ_max_scale_h2;
+                }
+            }
+        } else if constexpr (!std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
+            // 32-bit sums, 16 columns a warp: half2 element m belonged to column m % 2, float element l to half2 element l / 2
+            static_assert(cols_per_thread == 2, "bad cols_per_thread");
+#pragma unroll
+            for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
+#pragma unroll
+                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                    VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
                 }
             }
         } else {
@@ -1702,6 +1719,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     VKQ_C[i].x[l] *= KQ_max_scale_h2;
                 }
             }
+        } else if constexpr (!std::is_same_v<typename fattn_vkq_acc<T_C_VKQ>::type, T_C_VKQ>) {
+            // 32-bit sums, 16 columns a warp: half2 element m belonged to column m % 2, float element l to half2 element l / 2
+            static_assert(cols_per_thread == 2, "bad cols_per_thread");
+#pragma unroll
+            for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
+#pragma unroll
+                for (int l = 0; l < fattn_vkq_acc<T_C_VKQ>::type::ne; ++l) {
+                    VKQ_C[i].x[l] *= KQ_max_scale[(l / 2) % 2];
+                }
+            }
         } else {
 #pragma unroll
             for (int col = 0; col < cols_per_thread; ++col) {
@@ -1918,12 +1945,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 if constexpr (T_C_VKQ::dl == DATA_LAYOUT_I_MAJOR) {
 #pragma unroll
                     for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
+                        const T_C_VKQ VKQ_h2 = fattn_vkq_h2(VKQ_C[(k00 + k1)/T_C_VKQ::J]);
 #pragma unroll
                         for (int l = 0; l < T_C_VKQ::ne; ++l) {
                             const int j = j0 + T_C_VKQ::get_i(l);
                             const int k = k1 + T_C_VKQ::get_j(l);
 
-                            tile_Q[j*tile_stride + k] = VKQ_C[(k00 + k1)/T_C_VKQ::J].x[l];
+                            tile_Q[j*tile_stride + k] = VKQ_h2.x[l];
                         }
                     }
                 } else {
