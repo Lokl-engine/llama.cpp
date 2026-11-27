@@ -1274,6 +1274,19 @@ template<> struct mma_tile_sizes<512, 32> {
     using T_B_VKQ = tile< 8,  8, half2>; // column-major
     using T_C_VKQ = tile<16,  4, half2>; // row-major
 };
+#if defined(GGML_CUDA_FA_VKQ_F32)
+// With 32-bit value sums the 64-column kernel of a 512-wide head would hold 256 32-bit numbers a thread with the
+// wide tiles (a thread has 255 registers; measured on H200: a prompt read 5-17% slower, more the longer it is). The
+// thinner tiles hold 128, as the wide ones did with 16-bit sums, and the kernel keeps its 64 columns a block.
+template<> struct mma_tile_sizes<512, 64> {
+    using T_A_KQ  = tile<16,  8, half2>; // row-major
+    using T_B_KQ  = tile< 8,  8, half2>; // column-major
+    using T_C_KQ  = tile<16,  8, float>; // row-major
+    using T_A_VKQ = tile<16,  8, half2>; // row-major
+    using T_B_VKQ = tile< 8,  8, half2>; // column-major
+    using T_C_VKQ = tile<16,  4, half2>; // row-major
+};
+#endif // defined(GGML_CUDA_FA_VKQ_F32)
 #elif defined(AMD_WMMA_AVAILABLE)
 #ifdef RDNA3
 template<int DKQ, int ncols> struct mma_tile_sizes {
