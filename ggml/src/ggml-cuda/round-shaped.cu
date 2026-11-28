@@ -14,9 +14,13 @@ static __device__ __forceinline__ float round_shaped_cut(const int i) {
     return i == 0 ? 0.0f : (i == 1 ? 0.03f : (i == 2 ? 0.06f : 0.1f));
 }
 
-static __global__ void round_shaped_f32(
+// Two instances: plain shaped rounding, and the range choice. Both are bounded to 1024 threads a block (a vector of
+// up to 1024 numbers), so the compiler keeps each within the registers a full block may use; the range choice's
+// extra state would otherwise not launch at 512 threads and more.
+template <bool ranges>
+static __global__ void __launch_bounds__(1024) round_shaped_f32(
         const float * __restrict__ x, const float * __restrict__ t, float * __restrict__ y,
-        const int d, const int n_g, const int levels, const int ranges) {
+        const int d, const int n_g, const int levels) {
     const int64_t row  = blockIdx.x;
     const int     c    = threadIdx.x;
     const int     lane = c % 32;
@@ -136,7 +140,12 @@ void ggml_cuda_op_round_shaped(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     const dim3 block_nums(rows, 1, 1);
     const dim3 block_dims(d, 1, 1);
-    round_shaped_f32<<<block_nums, block_dims, 0, ctx.stream()>>>(
-        (const float *) src0->data, (const float *) src1->data, (float *) dst->data, d, n_g, levels, ranges);
+    if (ranges) {
+        round_shaped_f32<true><<<block_nums, block_dims, 0, ctx.stream()>>>(
+            (const float *) src0->data, (const float *) src1->data, (float *) dst->data, d, n_g, levels);
+    } else {
+        round_shaped_f32<false><<<block_nums, block_dims, 0, ctx.stream()>>>(
+            (const float *) src0->data, (const float *) src1->data, (float *) dst->data, d, n_g, levels);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
