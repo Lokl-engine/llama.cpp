@@ -3420,3 +3420,7 @@ struct llama_model_domyn_edge : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+// learned KV-cache transform helpers (src/models/lrot.cpp), shared by gemma4 and qwen35
+ggml_tensor * llama_lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor * x, int64_t d, int64_t n_h, int64_t n_tokens);
+ggml_tensor * llama_lrot_shape(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * T, ggml_type type);

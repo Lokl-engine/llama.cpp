@@ -669,6 +669,128 @@ kernel void kernel_fwht_tg(
     }
 }
 
+// GGML_OP_ROUND_SHAPED (see ggml_round_shaped). One vector of d numbers per threadgroup of nt threads; thread tid
+// holds the numbers tid, tid + nt, ... in registers, so the 32 numbers of a block sit in the 32 threads of one
+// simdgroup and the block's minimum, step and the places of its smallest and largest number come from shuffles.
+// The vector's blocks are then done one after another. Inside a block the 32 numbers are rounded in order within
+// the simdgroup: at step k thread k's rounding error goes to the threads after it by a broadcast (row i of the
+// matrix is read by the 32 threads side by side). When a block is done its 32 errors are in threadgroup memory and
+// every number of a later block adds its share of them to what is taken off it before its turn. One barrier a block.
+kernel void kernel_round_shaped_f32(
+        constant ggml_metal_kargs_round_shaped & args,
+        device const float * src0,
+        device const float * src1,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr int NW     = N_SIMDWIDTH;
+    constexpr int NE_MAX = 4;
+
+    threadgroup float s_e[NE_MAX*GGML_METAL_ROUND_SHAPED_NT];
+
+    const int64_t r = tgpig.x;
+    if (r >= args.nrows) {
+        return;
+    }
+
+    const int d      = args.d;
+    const int nt     = args.nt;
+    const int ne     = d / nt;
+    const int nsg    = nt / NW;      // simdgroups in the threadgroup = blocks per register
+    const int nb     = d / NW;
+    const int levels = args.levels;
+    const int tid    = sgitg * NW + tiisg;
+
+    const float lmax = (float) (levels - 1);
+
+    device const float * x = src0 + r * d;
+    device       float * y = dst  + r * d;
+    device const float * t = src1 + (r % args.n_g) * (int64_t) d * d;
+
+    float w  [NE_MAX];
+    float acc[NE_MAX];
+    float mn [NE_MAX];
+    float st [NE_MAX];
+    float ist[NE_MAX];
+    int   lo [NE_MAX];
+    int   hi [NE_MAX];
+
+    for (int j = 0; j < ne; j++) {
+        const float v = x[j*nt + tid];
+
+        float lo_v = v;
+        float hi_v = v;
+        int   lo_i = tiisg;
+        int   hi_i = tiisg;
+        for (int offset = NW/2; offset > 0; offset >>= 1) {
+            const float lo_o  = simd_shuffle_xor(lo_v, (ushort) offset);
+            const int   lo_oi = simd_shuffle_xor(lo_i, (ushort) offset);
+            const float hi_o  = simd_shuffle_xor(hi_v, (ushort) offset);
+            const int   hi_oi = simd_shuffle_xor(hi_i, (ushort) offset);
+            if (lo_o < lo_v || (lo_o == lo_v && lo_oi < lo_i)) {
+                lo_v = lo_o;
+                lo_i = lo_oi;
+            }
+            if (hi_o > hi_v || (hi_o == hi_v && hi_oi < hi_i)) {
+                hi_v = hi_o;
+                hi_i = hi_oi;
+            }
+        }
+
+        w  [j] = v;
+        acc[j] = 0.0f;
+        mn [j] = lo_v;
+        st [j] = (hi_v - lo_v) / lmax;
+        ist[j] = st[j] > 0.0f ? 1.0f / st[j] : 0.0f;
+        lo [j] = lo_i;
+        hi [j] = hi_i;
+    }
+
+    for (int b = 0; b < nb; b++) {
+        // block b is register b / nsg of simdgroup b % nsg
+        if (sgitg == b % nsg) {
+            const int jb = b / nsg;
+            const int c  = jb*nt + tid;
+
+            // column c of the matrix: tc[i*d] is the coefficient of number i's error
+            device const float * tc = t + c;
+
+            float wb = w[jb] - acc[jb];
+            for (int k = 0; k < NW; k++) {
+                float q = wb;
+                if (st[jb] > 0.0f) {
+                    float lv = round((wb - mn[jb])*ist[jb]);
+                    lv = clamp(lv, 0.0f, lmax);
+                    lv = tiisg == lo[jb] ? 0.0f : lv;
+                    lv = tiisg == hi[jb] ? lmax : lv;
+                    q  = mn[jb] + lv*st[jb];
+                }
+                const float e = simd_broadcast(wb - q, (ushort) k); // the error of thread k, whose turn it is
+                if (tiisg == k) {
+                    y[c]   = q;
+                    s_e[c] = e;
+                }
+                wb = tiisg > k ? wb - e*tc[(int64_t) (b*NW + k)*d] : wb;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int j = 0; j < ne; j++) {
+            if (j*nsg + sgitg > b) {
+                device const float * tc = t + (j*nt + tid);
+
+                float a = acc[j];
+                for (int k = 0; k < NW; k++) {
+                    a += s_e[b*NW + k]*tc[(int64_t) (b*NW + k)*d];
+                }
+                acc[j] = a;
+            }
+        }
+    }
+}
+
 typedef decltype(kernel_fwht<64, float>) kernel_fwht_f32_t;
 typedef decltype(kernel_fwht<64, half>)  kernel_fwht_f16_t;
 

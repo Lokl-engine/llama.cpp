@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_ROUND_SHAPED,
+
         GGML_OP_COUNT,
     };
 
@@ -2613,6 +2615,31 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,   // wait after this tensor has executed, return value is simply a full view of this tensor
             int32_t               us); // amount of time to wait in microseconds
+
+    // Shaped rounding of vectors that are about to be stored in blocks of 32 numbers with a minimum and a step per
+    // block (q4_1: 16 levels, q5_1: 32). a is [d, n_g, ...] (F32, contiguous; d a multiple of 32, at most 1024):
+    // one vector per (group, ...). t is [d, d, n_g] (F32): per group a unit upper-triangular matrix stored by rows,
+    // t[c + d*i] (c > i; the rest is not read) being how much of the rounding error of number i is taken off the
+    // later number c before c is rounded. The numbers of a vector are rounded in order; the errors of a finished
+    // block of 32 are taken off the later blocks together. The result has a's shape; every number lies exactly on a
+    // level of its block, and the smallest and the largest number of each block keep the lowest and the highest
+    // level, so a stock writer of that format stores these very levels.
+    GGML_API struct ggml_tensor * ggml_round_shaped(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * t,
+            int                   levels);
+
+    // ggml_round_shaped, and each block of 32 chooses its minimum and step among 16 narrowed ranges: [mn + a R,
+    // mx - b R] with R = mx - mn and a, b each one of 0, 0.03, 0.06, 0.1 (numbers outside are clamped; their error is
+    // spread like any other). The block keeps the range whose numbers' weighted squared rounding errors sum lowest,
+    // the weight of number i being t's diagonal entry (i, i) (unused by ggml_round_shaped; 1 gives equal weights).
+    // The block ends keep the lowest and the highest level, so a stock writer still stores these very levels.
+    GGML_API struct ggml_tensor * ggml_round_shaped_ranges(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * t,
+            int                   levels);
 
     // loss function
 

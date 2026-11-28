@@ -2238,6 +2238,127 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_round_shaped
+
+// see ggml_round_shaped: per vector, block after block of 32 numbers. Inside a block the numbers are rounded in order
+// and each error is taken off the later numbers of the block at once; when the block is done, its 32 errors are added,
+// in order, to what each number of the later blocks has taken off before its own block starts. The GPU kernels take
+// the sums in this same order.
+static void ggml_compute_forward_round_shaped_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const int     levels = ggml_get_op_params_i32(dst, 0);
+    const bool    ranges = ggml_get_op_params_i32(dst, 1) != 0;   // ggml_round_shaped_ranges
+    const int     n_cand = ranges ? 16 : 1;
+    const float   cut[4] = { 0.0f, 0.03f, 0.06f, 0.1f };
+    const int64_t d      = src0->ne[0];
+    const int64_t n_g    = src0->ne[1];
+    const int64_t rows   = ggml_nelements(src0) / d;
+    const int64_t nb     = d / 32;
+
+    GGML_ASSERT(d % 32 == 0 && d <= 1024);
+    GGML_ASSERT(src1->ne[0] == d && src1->ne[1] == d && src1->ne[2] == n_g);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float acc[1024];
+    float w[32];
+    float e[32];
+    float wc[32];
+    float qc[32];
+    float ec[32];
+
+    for (int64_t r = ith; r < rows; r += nth) {
+        const float * x = (const float *) src0->data + r * d;
+        float       * y = (float *) dst->data + r * d;
+        const float * T = (const float *) src1->data + (r % n_g) * d * d;
+
+        memset(acc, 0, d * sizeof(float));
+
+        for (int64_t j = 0; j < nb; j++) {
+            const float * xb = x + j * 32;
+
+            float lo_v = xb[0];
+            float hi_v = xb[0];
+            int   lo_i = 0;
+            int   hi_i = 0;
+            for (int k = 1; k < 32; k++) {
+                const float v = xb[k];
+                if (v < lo_v) { lo_v = v; lo_i = k; }
+                if (v > hi_v) { hi_v = v; hi_i = k; }
+            }
+            for (int k = 0; k < 32; k++) {
+                w[k] = xb[k] - acc[j * 32 + k];
+            }
+
+            // one range (ggml_round_shaped), or 16 narrowed ones of which the lowest weighted cost is kept
+            float best = INFINITY;
+            for (int cand = 0; cand < n_cand; cand++) {
+                const float R   = hi_v - lo_v;
+                const float mn  = lo_v + cut[cand / 4] * R;
+                const float st  = ((hi_v - cut[cand % 4] * R) - mn) / (levels - 1);
+                const float ist = st > 0.0f ? 1.0f / st : 0.0f;
+                float cost = 0.0f;
+                for (int k = 0; k < 32; k++) {
+                    wc[k] = w[k];
+                }
+                for (int k = 0; k < 32; k++) {
+                    float q = wc[k];
+                    if (st > 0.0f) {
+                        float lv = roundf((wc[k] - mn) * ist);
+                        lv = lv < 0.0f ? 0.0f : (lv > (float) (levels - 1) ? (float) (levels - 1) : lv);
+                        if (k == lo_i) { lv = 0.0f; }
+                        if (k == hi_i) { lv = (float) (levels - 1); }
+                        q = mn + lv * st;
+                    }
+                    qc[k] = q;
+                    ec[k] = wc[k] - q;
+
+                    const float * t = T + (j * 32 + k) * d + j * 32;   // row of this number, from its block's first column
+                    if (ranges) {
+                        cost += ec[k] * ec[k] * t[k];                  // the diagonal: this number's weight
+                    }
+                    for (int c = k + 1; c < 32; c++) {
+                        wc[c] -= ec[k] * t[c];
+                    }
+                }
+                if (cand == 0 || cost < best) {
+                    best = cost;
+                    for (int k = 0; k < 32; k++) {
+                        y[j * 32 + k] = qc[k];
+                        e[k]          = ec[k];
+                    }
+                }
+            }
+
+            for (int k = 0; k < 32; k++) {
+                const float * t = T + (j * 32 + k) * d;
+                for (int64_t c = (j + 1) * 32; c < d; c++) {
+                    acc[c] += e[k] * t[c];
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_round_shaped(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_round_shaped_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_sleep
 
 void ggml_compute_forward_sleep(const ggml_compute_params * params, ggml_tensor * dst) {

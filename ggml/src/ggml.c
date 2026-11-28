@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "ROUND_SHAPED",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "round_shaped(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6219,6 +6223,40 @@ struct ggml_tensor * ggml_sleep(
     result->op     = GGML_OP_SLEEP;
     result->src[0] = a;
 
+    return result;
+}
+
+// ggml_round_shaped
+
+struct ggml_tensor * ggml_round_shaped(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * t,
+        int                   levels) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(t->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[0] % 32 == 0 && a->ne[0] <= 1024);
+    GGML_ASSERT(t->ne[0] == a->ne[0] && t->ne[1] == a->ne[0] && t->ne[2] == a->ne[1] && t->ne[3] == 1);
+    GGML_ASSERT(levels >= 2 && levels <= 256);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_i32(result, 0, levels);
+
+    result->op     = GGML_OP_ROUND_SHAPED;
+    result->src[0] = a;
+    result->src[1] = t;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_round_shaped_ranges(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * t,
+        int                   levels) {
+    struct ggml_tensor * result = ggml_round_shaped(ctx, a, t, levels);
+    ggml_set_op_params_i32(result, 1, 1);
     return result;
 }
 
