@@ -2630,6 +2630,17 @@ extern "C" {
             struct ggml_tensor  * t,
             int                   levels);
 
+    // ggml_round_shaped, and each block of 32 chooses its minimum and step among 16 narrowed ranges: [mn + a R,
+    // mx - b R] with R = mx - mn and a, b each one of 0, 0.03, 0.06, 0.1 (numbers outside are clamped; their error is
+    // spread like any other). The block keeps the range whose numbers' weighted squared rounding errors sum lowest,
+    // the weight of number i being t's diagonal entry (i, i) (unused by ggml_round_shaped; 1 gives equal weights).
+    // The block ends keep the lowest and the highest level, so a stock writer still stores these very levels.
+    GGML_API struct ggml_tensor * ggml_round_shaped_ranges(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * t,
+            int                   levels);
+
     // loss function
 
     GGML_API struct ggml_tensor * ggml_cross_entropy_loss(

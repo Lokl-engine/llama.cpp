@@ -6250,6 +6250,16 @@ struct ggml_tensor * ggml_round_shaped(
     return result;
 }
 
+struct ggml_tensor * ggml_round_shaped_ranges(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * t,
+        int                   levels) {
+    struct ggml_tensor * result = ggml_round_shaped(ctx, a, t, levels);
+    ggml_set_op_params_i32(result, 1, 1);
+    return result;
+}
+
 // ggml_cross_entropy_loss
 
 struct ggml_tensor * ggml_cross_entropy_loss(

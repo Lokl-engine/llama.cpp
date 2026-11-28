@@ -1911,7 +1911,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[0]->ne[0] % GGML_METAL_ROUND_SHAPED_NT == 0 && op->src[0]->ne[0] <= 4*GGML_METAL_ROUND_SHAPED_NT &&
-                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   ggml_get_op_params_i32(op, 1) == 0;   // the per-block range choice (ggml_round_shaped_ranges): CPU and CUDA only
         case GGML_OP_MUL_MAT:
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
                 return false;

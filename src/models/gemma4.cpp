@@ -4,41 +4,6 @@
 
 #include <cstdlib>
 
-// learned cache transform: x [d, n_h, n_tokens] times a matrix. M is {d, d}, one for the layer, or {d, d, n_g}, one per
-// KV head; the n_h heads then come as n_g groups of n_h / n_g, in order
-static ggml_tensor * lrot_mul(ggml_context * ctx0, ggml_tensor * M, ggml_tensor * x, int64_t d, int64_t n_h, int64_t n_tokens) {
-    x = ggml_cont(ctx0, x);
-    if (ggml_n_dims(M) < 3) {
-        return ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, M, ggml_reshape_2d(ctx0, x, d, n_h * n_tokens)), d, n_h, n_tokens);
-    }
-    const int64_t n_g = M->ne[2];
-    const int64_t r   = n_h / n_g;
-    x = ggml_reshape_4d(ctx0, x, d, r, n_g, n_tokens);
-    x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2));  // {d, r, n_tokens, n_g}
-    x = ggml_mul_mat(ctx0, M, ggml_reshape_3d(ctx0, x, d, r * n_tokens, n_g));
-    x = ggml_reshape_4d(ctx0, x, d, r, n_tokens, n_g);
-    x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2));  // {d, r, n_g, n_tokens}
-    return ggml_reshape_3d(ctx0, x, d, n_h, n_tokens);
-}
-
-// Shaped rounding of a q4_1 / q5_1 cache. x {d, n_g, n_tokens} holds the vectors the cache is about to round in blocks
-// of 32 (a minimum and a step per block). Plain rounding takes every number to its nearest level, so the error is
-// equally large in every direction. ggml_round_shaped rounds the numbers of a vector in order and, before each one,
-// takes off it a share of the earlier numbers' rounding errors, given by the head's matrix T {d, d, n_g} (computed
-// offline from what the queries, or the output, are sensitive to), which leaves the error where it matters least.
-// The result lies on each block's levels, so the stock writer stores those very levels: the cache format and every
-// reader are unchanged.
-static ggml_tensor * lrot_shape(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * T, ggml_type type) {
-    if (T == nullptr || (type != GGML_TYPE_Q4_1 && type != GGML_TYPE_Q5_1)) {
-        return x;
-    }
-    static const bool off = getenv("LLAMA_KV_SHAPE_OFF") != nullptr && atoi(getenv("LLAMA_KV_SHAPE_OFF")) != 0;
-    if (off) {  // measurements: the same maps with plain rounding
-        return x;
-    }
-    return ggml_round_shaped(ctx0, ggml_cont(ctx0, x), T, type == GGML_TYPE_Q4_1 ? 16 : 32);
-}
-
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -408,21 +373,21 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             const ggml_type lrot_type = llama_kv_layer_type(hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_k, il);
             if (lrot_k(il)) {  // learned cache transform
                 Kcur = ggml_mul(ctx0, ggml_sub(ctx0, Kcur, lr.attn_k_lrot_mu), lr.attn_k_lrot_s);
-                Kcur = lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
-                Kcur = lrot_shape(ctx0, Kcur, lr.attn_k_lrot_u, lrot_type);
+                Kcur = llama_lrot_mul(ctx0, lr.attn_k_lrot, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Kcur = llama_lrot_shape(ctx0, Kcur, lr.attn_k_lrot_u, lrot_type);
                 Qcur = ggml_mul(ctx0, Qcur, lr.attn_q_lrot_s);
                 // the queries take their own matrix when the key matrix is not a rotation
-                Qcur = lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
+                Qcur = llama_lrot_mul(ctx0, lr.attn_q_lrot ? lr.attn_q_lrot : lr.attn_k_lrot, Qcur, n_embd_head, n_head, n_tokens);
             }
             if (lrot_v(il)) {
                 Vcur = ggml_mul(ctx0, ggml_sub(ctx0, Vcur, lr.attn_v_lrot_mu), lr.attn_v_lrot_s);
-                Vcur = lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
-                Vcur = lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, llama_kv_layer_type(hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v, il));
+                Vcur = llama_lrot_mul(ctx0, lr.attn_v_lrot, Vcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = llama_lrot_shape(ctx0, Vcur, lr.attn_v_lrot_u, llama_kv_layer_type(hparams.is_swa(il) && cparams.type_swa != GGML_TYPE_COUNT ? cparams.type_swa : cparams.type_v, il));
                 cur = build_attn(inp_attn, nullptr,
                         nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                         hparams.f_attention_scale, il);
                 // o = (o' R^T) / s + mu per query head, then the output projection
-                cur = lrot_mul(ctx0, lr.attn_v_lrot_inv, ggml_reshape_3d(ctx0, ggml_cont(ctx0, cur), n_embd_head, n_head, n_tokens), n_embd_head, n_head, n_tokens);
+                cur = llama_lrot_mul(ctx0, lr.attn_v_lrot_inv, ggml_reshape_3d(ctx0, ggml_cont(ctx0, cur), n_embd_head, n_head, n_tokens), n_embd_head, n_head, n_tokens);
                 cur = ggml_add(ctx0, ggml_mul(ctx0, cur, lr.attn_o_lrot_s), lr.attn_o_lrot_mu);
                 cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
                 cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
