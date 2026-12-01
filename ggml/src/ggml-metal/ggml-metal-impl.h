@@ -140,6 +140,13 @@
 #define OP_FLASH_ATTN_EXT_TENSOR_NCPSG       64
 #define OP_FLASH_ATTN_EXT_TENSOR_NSG         8
 
+// the tensor API kernel over a quantized K/V cache (kernel_flash_attn_ext_tensor_<q>) dequantizes each block of
+// OP_FLASH_ATTN_EXT_TENSOR_NCPSG cache rows in slices of this many bytes of threadgroup memory: K in slices of
+// SLICE/(2*NCPSG) head elements, V in slices of SLICE/(2*DV) rows. the scores of a block of rows share the buffer
+#define OP_FLASH_ATTN_EXT_TENSOR_Q_SLICE     8192
+// the largest number of query rows for which the tensor kernel reads a quantized cache directly (see ggml-metal-ops.cpp)
+#define OP_FLASH_ATTN_EXT_TENSOR_Q_MAX_ROWS  256
+
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
 

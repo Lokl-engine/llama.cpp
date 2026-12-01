@@ -3497,6 +3497,62 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     return ne11_attn % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
 }
 
+// the tensor API kernel that reads a quantized K/V cache directly (kernel_flash_attn_ext_tensor_q): the cache is not
+// dequantized to F16 before the op. the caller checks that the op takes neither the sparse path nor K/V row lists
+// each threadgroup dequantizes the cache blocks it reads, so the dequantization is repeated for every block of queries
+// and every query head of a K/V head: with many query rows the F16 copy made once per op is cheaper
+// GGML_METAL_FA_TENSOR_Q_DISABLE=1 keeps the F16 copy, GGML_METAL_FA_TENSOR_Q_MAX_ROWS=n sets the largest number of
+// query rows for which the cache is read directly
+static bool ggml_metal_op_flash_attn_ext_use_tensor_q(const ggml_tensor * op, bool has_tensor) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    static const bool disabled = getenv("GGML_METAL_FA_TENSOR_Q_DISABLE") != nullptr;
+    static const int64_t max_rows = [] {
+        const char * s = getenv("GGML_METAL_FA_TENSOR_Q_MAX_ROWS");
+        return s ? (int64_t) atoll(s) : (int64_t) OP_FLASH_ATTN_EXT_TENSOR_Q_MAX_ROWS;
+    }();
+
+    if (disabled || !has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        return false;
+    }
+
+    if (op->src[5] != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * K = op->src[1];
+    const ggml_tensor * V = op->src[2];
+
+    // instantiated types and head sizes !! sync with kernels/fa_tensor.metal !!
+    if (K->type != V->type || (K->type != GGML_TYPE_Q4_1 && K->type != GGML_TYPE_Q8_0)) {
+        return false;
+    }
+
+    const int64_t dk = K->ne[0];
+    const int64_t dv = V->ne[0];
+
+    if (!((dk == 128 && dv == 128) || (dk == 256 && dv == 256) || (dk == 512 && dv == 512))) {
+        return false;
+    }
+
+    const int64_t ne01 = op->src[0]->ne[1];
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne03 = op->src[0]->ne[3];
+
+    if (ne01 > max_rows) {
+        return false;
+    }
+
+    // the same rule as for the F16 tensor kernel: few heads and small batches do not fill the GPU
+    const int64_t nqptg = dk >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG;
+
+    if (((ne01 + nqptg - 1)/nqptg)*ne02*ne03*dk < 8192) {
+        return false;
+    }
+
+    return K->ne[1] % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
+}
+
 // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
 // the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
@@ -3886,8 +3942,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // attends over it with the F16 kernel - quantized KV is first dequantized with the F16 pass
     const bool rows_gather = has_rows && !use_vec;
 
+    // the tensor kernel over a quantized cache reads the cache directly
+    const bool use_tensor_q = !use_sparse && !has_rows && ggml_metal_op_flash_attn_ext_use_tensor_q(op, props_dev->has_tensor);
+
     // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
-    const bool dequant_kv = !use_sparse && (rows_gather ?
+    const bool dequant_kv = !use_sparse && !use_tensor_q && (rows_gather ?
         ggml_is_quantized(op->src[1]->type) : ggml_metal_op_flash_attn_ext_use_kv_f16(op));
 
     const bool use_kv_f16 = !use_sparse && (rows_gather ? true : dequant_kv);
@@ -4063,7 +4122,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
+    if (use_tensor_q || (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor))) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_TENSOR_NCPSG; // cache values per threadgroup
@@ -4137,9 +4196,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         };
 
         // shared memory layout: queries (16-bit), scores (float), probabilities (16-bit), row scale (float), rescale flag (int)
-        const size_t smem = GGML_PAD(nqptg*ne00*sizeof(ggml_fp16_t) + nqptg*ncpsg*(sizeof(float) + sizeof(ggml_fp16_t)) + nqptg*sizeof(float) + sizeof(int32_t), 16);
+        // over a quantized cache: queries, probabilities, row scale, rescale flag (4 ints), then the slice buffer that
+        // holds a slice of K, the scores or a slice of V
+        const size_t smem = use_tensor_q ?
+            GGML_PAD(nqptg*ne00*sizeof(ggml_fp16_t) + nqptg*ncpsg*sizeof(ggml_fp16_t) + nqptg*sizeof(float) + 4*sizeof(int32_t) + OP_FLASH_ATTN_EXT_TENSOR_Q_SLICE, 16) :
+            GGML_PAD(nqptg*ne00*sizeof(ggml_fp16_t) + nqptg*ncpsg*(sizeof(float) + sizeof(ggml_fp16_t)) + nqptg*sizeof(float) + sizeof(int32_t), 16);
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap, use_tensor_q);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);

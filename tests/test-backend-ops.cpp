@@ -13436,6 +13436,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // batch attention over a quantized KV cache: covers the kernels that read the quantized cache directly for a block
+    // of query rows (kv = 1000 is not a multiple of the rows per block and takes the other kernels)
+    for (int hs : { 128, 256, 512, }) {
+        for (int nr2 : { 6, 8, }) {
+            for (int kv : { 256, 1000, 4096, }) {
+                for (int nb : { 32, 64, 75, 256, }) {
+                    for (ggml_type type_KV : { GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                        if (kv == 4096 && nb == 64) {
+                            // with sinks, with a logit softcap, permuted, without a mask, two sequences, V a view of K
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true,  true,  0, 0,     GGML_PREC_F32, type_KV, type_KV));
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true,  false, 0, 10.0f, GGML_PREC_F32, type_KV, type_KV));
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true,  false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, false, false, 0, 0,     GGML_PREC_F32, type_KV, type_KV));
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 2}, kv, nb, true,  false, 0, 0,     GGML_PREC_F32, type_KV, type_KV));
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true,  false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
@@ -14422,6 +14445,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,     0));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
+
+    // batch attention over a 4-bit (q4_1) or 8-bit (q8_0) cache, as in prompt reading with a few to many rows per pass:
+    // head size 256 with 6 query heads per K/V head, 512 with 8, and a short sliding window with 2
+    for (int64_t kv : {4096, 16384, 65536}) {
+        for (int64_t nb : {64, 128, 256, 512}) {
+            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_1}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+    for (int64_t nb : {64, 512}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 16, {2, 1}, 1024 + nb, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+        }
+    }
 
     // GLM 4.7 Flash gqa20
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
