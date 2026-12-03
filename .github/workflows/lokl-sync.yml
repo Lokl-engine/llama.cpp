@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'Lokl-engine/llama.cpp'
+    if: github.repository_id == '1470433276' # Lokl's llama.cpp fork
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
