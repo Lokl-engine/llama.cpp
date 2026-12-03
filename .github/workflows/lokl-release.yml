@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   macos-arm64:
-    if: github.repository == 'Lokl-engine/llama.cpp'
+    if: github.repository_id == '1470433276' # Lokl's llama.cpp fork
     runs-on: macos-26
     env:
       TAG: ${{ inputs.tag }}
